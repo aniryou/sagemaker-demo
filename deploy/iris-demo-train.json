@@ -1,0 +1,45 @@
+{
+  "Version": "2020-12-01",
+  "Metadata": {},
+  "Parameters": [
+    {
+      "Name": "KedroParams",
+      "Type": "String",
+      "DefaultValue": ""
+    }
+  ],
+  "Steps": [
+    {
+      "Name": "kedro-run-train",
+      "Type": "Processing",
+      "Arguments": {
+        "ProcessingResources": {
+          "ClusterConfig": {
+            "InstanceType": "ml.t3.medium",
+            "InstanceCount": 1,
+            "VolumeSizeInGB": 30
+          }
+        },
+        "AppSpecification": {
+          "ImageUri": "${IMAGE_URI}",
+          "ContainerArguments": [
+            "--pipeline",
+            "train",
+            "--params",
+            {
+              "Get": "Parameters.KedroParams"
+            }
+          ]
+        },
+        "RoleArn": "${ROLE_ARN}",
+        "Environment": {
+          "IRIS_BUCKET": "${BUCKET}",
+          "AWS_DEFAULT_REGION": "${REGION}"
+        },
+        "StoppingCondition": {
+          "MaxRuntimeInSeconds": 3600
+        }
+      }
+    }
+  ]
+}

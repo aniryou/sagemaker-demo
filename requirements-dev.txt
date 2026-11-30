@@ -1,5 +1,4 @@
 # Packages for local development and deployment. Use Python 3.11, the same as the image.
 -r requirements.txt
-sagemaker>=2.230,<3
 pytest
 kedro-viz
