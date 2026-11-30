@@ -22,7 +22,7 @@ The sequence diagram below uses the same step numbers.
 **Snowflake and the EventBridge schedule are the target design.** The deployed
 pipelines read `iris.csv` and `iris_batch.csv` from the project S3 bucket and
 write `predictions.csv` to the same bucket. To start inference, run
-`python deploy/pipelines.py run inference`.
+`python scripts/run_pipeline.py inference`.
 
 The diagram source is [`docs/architecture/specs.json`](docs/architecture/specs.json).
 You can edit a copy in draw.io: [`iris-demo-architecture.drawio`](docs/architecture/iris-demo-architecture.drawio).
@@ -71,9 +71,14 @@ sequenceDiagram
   is installed when the job starts.
 - **The image is yours.** The [`Dockerfile`](Dockerfile) starts from
   `python:3.11-slim`, installs `requirements.txt` and copies the Kedro project.
-  `deploy/build_image.py` builds it and pushes it to ECR. `deploy/pipelines.py deploy`
-  pins the digest of the `latest` image in the pipelines. Thus, a new image
-  changes the pipelines only when you deploy again.
+  The CD workflow builds it for each git tag `v*` and pushes it to ECR with
+  that version. `scripts/build_image.py` does the same from your computer.
+- **The pipelines are three JSON files.** [`deploy/`](deploy) holds one
+  SageMaker pipeline definition per Kedro pipeline. Each has one Processing
+  step: the project image with the arguments `--pipeline <name>` and
+  `--params <KedroParams>`. `deploy/deploy.py <version>` points the image tag
+  `latest` at a version, fills the image, role, bucket and region into the
+  files and creates or updates the pipelines. It needs only boto3.
 - **The Kedro catalog does all data access.** `conf/sagemaker/globals.yml` sets
   `data_root` to `s3://<bucket>/data`. The deploy script puts the bucket name
   into the `IRIS_BUCKET` variable of each job. Thus, the catalog is the same on
@@ -96,7 +101,7 @@ sequenceDiagram
   champion by default. The Kedro runtime parameter `model_tag` selects another
   tag for one run: `KedroParams=model_tag=challenger` registers a challenger
   and leaves the champion as it is, evaluates the challenger, or scores with
-  it. `python deploy/registry.py promote <version>` moves the champion tag.
+  it. `python scripts/registry.py promote <version>` moves the champion tag.
 
 ## Kedro pipelines
 
@@ -126,22 +131,22 @@ kedro run --pipeline inference              # local: score data/01_raw/iris_batc
 kedro viz run                               # show the pipelines in the browser
 pytest                                      # unit tests, no AWS account needed
 
-python deploy/setup_infra.py                # make the bucket and data, the ECR repository, the IAM roles, the registry group, Studio
-python deploy/build_image.py                # build the project image and push it to ECR (needs Docker)
-python deploy/pipelines.py deploy           # make or update the three pipelines with the latest image
+python scripts/setup_infra.py               # make the bucket and data, the ECR repository, the IAM roles, the registry group, Studio
+python scripts/build_image.py --tag v1.0.0  # build the project image on this computer, push it to ECR (needs Docker)
+python deploy/deploy.py v1.0.0              # latest = v1.0.0, create or update the three pipelines with it
 
-python deploy/pipelines.py run train        # register a new champion
-python deploy/pipelines.py run train -p KedroParams=model.n_estimators=200,model.max_depth=4
-python deploy/pipelines.py run evaluate     # store the metrics of the champion in the registry
-python deploy/pipelines.py run inference    # score with the champion
+python scripts/run_pipeline.py train        # register a new champion
+python scripts/run_pipeline.py train -p KedroParams=model.n_estimators=200,model.max_depth=4
+python scripts/run_pipeline.py evaluate     # store the metrics of the champion in the registry
+python scripts/run_pipeline.py inference    # score with the champion
 
-python deploy/pipelines.py run train -p KedroParams=model_tag=challenger      # register a challenger, champion unchanged
-python deploy/pipelines.py run evaluate -p KedroParams=model_tag=challenger   # store the metrics of the challenger
-python deploy/pipelines.py run inference -p KedroParams=model_tag=challenger  # shadow test with the challenger
-python deploy/registry.py list                                                # versions, tags, metrics
-python deploy/registry.py promote 2                                           # champion = version 2
+python scripts/run_pipeline.py train -p KedroParams=model_tag=challenger      # register a challenger, champion unchanged
+python scripts/run_pipeline.py evaluate -p KedroParams=model_tag=challenger   # store the metrics of the challenger
+python scripts/run_pipeline.py inference -p KedroParams=model_tag=challenger  # shadow test with the challenger
+python scripts/registry.py list                                               # versions, tags, metrics
+python scripts/registry.py promote 2                                          # champion = version 2
 
-python deploy/teardown.py --yes             # delete all project resources
+python scripts/teardown.py --yes            # delete all project resources
 ```
 
 The deploy scripts read only the AWS values from `.env`: `AWS_ACCESS_KEY_ID`,
@@ -149,13 +154,24 @@ The deploy scripts read only the AWS values from `.env`: `AWS_ACCESS_KEY_ID`,
 `.env.sample` shows the format. If the environment already has credentials or
 `AWS_PROFILE`, the scripts do not read `.env`.
 
-After a run, the `run` command prints the result: the champion version and its
+After a run, `run_pipeline.py` prints the result: the champion version and its
 metadata after `train` and `evaluate`, the S3 path of the predictions after
 `inference`.
 
 On a computer without Docker, the package `sagemaker-studio-image-build` builds
 the same Dockerfile in AWS CodeBuild:
-`pip install sagemaker-studio-image-build && sm-docker build . --repository iris-demo:latest`.
+`pip install sagemaker-studio-image-build && sm-docker build . --repository iris-demo:v1.0.0`.
+
+### Continuous deployment
+
+[`.github/workflows/cd.yml`](.github/workflows/cd.yml) runs for each git tag
+`v*`, or by hand with a version. It builds the image, pushes it to ECR as
+`iris-demo:<version>`, and runs `python deploy/deploy.py <version>`. The
+workflow needs the repository secrets `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` of a user that can push to ECR and update the
+pipelines, and the repository variable `AWS_REGION` if the region is not
+`us-west-2`. The pipelines reference the version tag, not `latest`. Thus, each
+pipeline execution records the exact image it ran.
 
 ## Layout
 
@@ -164,11 +180,14 @@ Dockerfile           the project image: python:3.11-slim, requirements.txt, the 
 conf/base            catalog and parameters       conf/sagemaker   data_root on S3, registry datasets
 src/iris_demo        Kedro pipelines: data_processing, training, evaluation, inference
 src/iris_demo/datasets   SageMakerModelDataset, SageMakerModelMetricsDataset
-deploy/build_image.py    build the image, push it to ECR
-deploy/pipelines.py  SageMaker pipeline definitions, the deploy and run commands
-deploy/registry.py   list the model versions, promote a challenger
-deploy/setup_infra.py, teardown.py
-tests                unit tests with a stubbed SageMaker client
+deploy/iris-demo-{train,evaluate,inference}.json   the SageMaker pipeline definitions
+deploy/deploy.py     latest = <version>; create or update the pipelines from the JSON files
+.github/workflows/cd.yml   build, push and deploy for a git tag v*
+scripts/setup_infra.py, teardown.py   the AWS resources
+scripts/build_image.py    build the image on this computer, push it to ECR
+scripts/run_pipeline.py   start a pipeline and wait for it
+scripts/registry.py       list the model versions, promote a challenger
+tests                unit tests with stubbed AWS clients
 docs/architecture    diagram spec and renderer (aniryou/drawing-skills architecture-skill)
 docs/kedro-viz       screenshots of kedro viz
 ```
